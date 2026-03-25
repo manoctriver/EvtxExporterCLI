@@ -57,3 +57,6 @@ ContextSources/
 
 ## Solution file (workspace-specific)
 CopilotCLI.sln
+
+## Test output artifacts
+*.evtx
