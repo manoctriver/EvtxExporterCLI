@@ -20,10 +20,19 @@ public enum ExportFormat
 public class EventExporter
 {
     private readonly bool _noHeader;
+    private readonly TimeZoneInfo _timezone;
 
-    public EventExporter(bool noHeader = false)
+    public EventExporter(bool noHeader = false, TimeZoneInfo? timezone = null)
     {
         _noHeader = noHeader;
+        _timezone = timezone ?? TimeZoneInfo.Utc;
+    }
+
+    private DateTime? ConvertTime(DateTime? utcTime)
+    {
+        if (utcTime == null) return null;
+        return TimeZoneInfo.ConvertTimeFromUtc(
+            DateTime.SpecifyKind(utcTime.Value, DateTimeKind.Utc), _timezone);
     }
 
     /// <summary>
@@ -54,7 +63,7 @@ public class EventExporter
 
         foreach (var evt in events)
         {
-            var time = evt.TimeCreated?.ToString("yyyy-MM-dd HH:mm:ss") ?? "";
+            var time = ConvertTime(evt.TimeCreated)?.ToString("yyyy-MM-dd HH:mm:ss") ?? "";
             var level = EscapeCsv(evt.Level);
             var source = EscapeCsv(evt.Source);
             var id = evt.Id.ToString();
@@ -75,7 +84,7 @@ public class EventExporter
 
         foreach (var evt in events)
         {
-            var time = evt.TimeCreated?.ToString("M/d/yyyy h:mm:ss tt") ?? "";
+            var time = ConvertTime(evt.TimeCreated)?.ToString("M/d/yyyy h:mm:ss tt") ?? "";
             var level = evt.Level;
             var source = evt.Source;
             var id = evt.Id.ToString();
@@ -96,7 +105,7 @@ public class EventExporter
 
         var eventList = events.Select(e => new
         {
-            timeCreated = e.TimeCreated,
+            timeCreated = ConvertTime(e.TimeCreated),
             level = e.Level,
             source = e.Source,
             id = e.Id,
@@ -123,6 +132,8 @@ public class EventExporter
             return text;
 
         var sb = new StringBuilder(text.Length);
+        bool prevSpace = false;
+
         foreach (char c in text)
         {
             // Skip invisible/formatting Unicode characters
@@ -132,30 +143,43 @@ public class EventExporter
             {
                 continue;
             }
-            // Convert non-breaking space to regular space
-            else if (c == '\u00A0')
+
+            char output;
+            // Convert non-breaking space, newlines, tabs to regular space
+            if (c == '\u00A0' || c == '\r' || c == '\n' || c == '\t')
             {
-                sb.Append(' ');
-            }
-            // Convert newlines/tabs to spaces
-            else if (c == '\r' || c == '\n' || c == '\t')
-            {
-                sb.Append(' ');
+                output = ' ';
             }
             // Keep printable characters
             else if (!char.IsControl(c) || c == ' ')
             {
-                sb.Append(c);
+                output = c;
             }
+            else
+            {
+                continue;
+            }
+
+            // Collapse consecutive spaces
+            if (output == ' ')
+            {
+                if (prevSpace) continue;
+                prevSpace = true;
+            }
+            else
+            {
+                prevSpace = false;
+            }
+
+            sb.Append(output);
         }
 
-        // Collapse multiple spaces into one
-        var result = sb.ToString();
-        while (result.Contains("  "))
-        {
-            result = result.Replace("  ", " ");
-        }
+        // Trim leading/trailing spaces
+        var len = sb.Length;
+        int start = 0;
+        while (start < len && sb[start] == ' ') start++;
+        while (len > start && sb[len - 1] == ' ') len--;
 
-        return result.Trim();
+        return sb.ToString(start, len - start);
     }
 }

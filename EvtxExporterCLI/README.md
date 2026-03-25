@@ -8,7 +8,10 @@ A command-line tool to export Windows Event Log files (.evtx) to CSV, TXT, or JS
 - ✅ **Wildcard support** for input files (`*.evtx`)
 - ✅ **Provider database support** for offline description resolution
 - ✅ **Filter events** by level, source, event ID, or time range
+- ✅ **Timezone conversion** for output timestamps (UTC offset or named timezone)
 - ✅ **Per-file output** or combined output
+- ✅ **Resilient processing** - skips corrupted records instead of aborting
+- ✅ **Elapsed time tracking** in progress output
 - ✅ **Self-contained executable** - no .NET installation required
 
 ## Installation
@@ -48,6 +51,22 @@ EvtxExporterCLI -i "C:\Logs\*.evtx" -f json
 EvtxExporterCLI -i "C:\Logs\*.evtx" -o "C:\Output\combined.csv"
 ```
 
+### Timezone Examples
+
+```bash
+# Export with UTC offset
+EvtxExporterCLI -i "*.evtx" -tz -4
+
+# Export with fractional offset
+EvtxExporterCLI -i "*.evtx" -tz +5:30
+
+# Export with named timezone
+EvtxExporterCLI -i "*.evtx" -tz "Eastern Standard Time"
+
+# List all available timezone IDs
+EvtxExporterCLI --list-timezones
+```
+
 ### Filtering Examples
 
 ```bash
@@ -81,6 +100,8 @@ EvtxExporterCLI -i "*.evtx" -l Error -l Critical --start-time "2026-01-01" -f js
 | `--start-time` | | Include events on or after this time |
 | `--end-time` | | Include events on or before this time |
 | `--sort` | | Sort order by time: `asc` or `desc` (default: desc) |
+| `--timezone` | `-tz` | Timezone for output timestamps. UTC offset (e.g. `-4`, `+5:30`) or named ID (default: UTC) |
+| `--list-timezones` | | List available timezone IDs and exit |
 | `--no-header` | | Suppress header row in CSV/TXT output |
 | `--quiet` | `-q` | Suppress progress messages |
 | `--help` | `-h` | Show help |
@@ -130,6 +151,25 @@ TimeCreated,Level,Source,EventID,Description,SourceFile
     "sourceFile": "ServerA\\SMBServer-Operational.evtx"
   }
 ]
+```
+
+> **Note:** Timestamps in output reflect the timezone specified by `--timezone` (default: UTC).
+
+## Corrupted Record Handling
+
+EVTX files collected from running systems (e.g. via offline disk inspection) may have the DIRTY flag set and contain corrupted records. The tool handles this gracefully:
+
+- **Detects the DIRTY flag** in EVTX file headers and warns before processing
+- **Skips corrupted records** instead of aborting the entire file
+- **Reports skipped count** so you know how many records were unreadable
+- **Exports all valid records** — no data is lost
+
+Example output:
+```
+Reading: System.evtx
+  Warning: System.evtx has the DIRTY flag set (not cleanly closed). Some records may be unreadable.
+  Found 161,513 events (8.2s)
+  Warning: Skipped 47 corrupted record(s)
 ```
 
 ---

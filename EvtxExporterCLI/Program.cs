@@ -1,4 +1,5 @@
 using System.CommandLine;
+using System.Diagnostics;
 using EvtxExporterCLI.ProviderDatabase;
 using EvtxExporterCLI.Services;
 
@@ -8,6 +9,16 @@ class Program
 {
     static async Task<int> Main(string[] args)
     {
+        // Handle --list-timezones before command parsing (no other args required)
+        if (args.Contains("--list-timezones"))
+        {
+            foreach (var tz in TimeZoneInfo.GetSystemTimeZones())
+            {
+                Console.WriteLine($"{tz.Id,-45} {tz.DisplayName}");
+            }
+            return 0;
+        }
+
         // Define options
         var inputOption = new Option<string[]>(
             aliases: ["-i", "--input"],
@@ -75,6 +86,15 @@ class Program
             aliases: ["-q", "--quiet"],
             description: "Suppress progress messages");
 
+        var timezoneOption = new Option<string>(
+            aliases: ["-tz", "--timezone"],
+            getDefaultValue: () => "UTC",
+            description: "Timezone for output timestamps. Accepts UTC offset (e.g. -4, +5:30, -05:00) or timezone ID (e.g. 'Eastern Standard Time'). Use --list-timezones for IDs");
+
+        var listTimezonesOption = new Option<bool>(
+            aliases: ["--list-timezones"],
+            description: "List available timezone IDs and exit");
+
         // Create root command
         var rootCommand = new RootCommand("EVTX Exporter CLI - Export Windows Event Log files to CSV, TXT, or JSON")
         {
@@ -89,7 +109,9 @@ class Program
             endTimeOption,
             sortOption,
             noHeaderOption,
-            quietOption
+            quietOption,
+            timezoneOption,
+            listTimezonesOption
         };
 
         rootCommand.SetHandler(async (context) =>
@@ -106,11 +128,12 @@ class Program
             var sort = context.ParseResult.GetValueForOption(sortOption);
             var noHeader = context.ParseResult.GetValueForOption(noHeaderOption);
             var quiet = context.ParseResult.GetValueForOption(quietOption);
+            var timezone = context.ParseResult.GetValueForOption(timezoneOption);
 
             context.ExitCode = await RunExport(
                 input, output, format, databases,
                 levels, sources, ids, startTime, endTime,
-                sort, noHeader, quiet,
+                sort, noHeader, quiet, timezone,
                 context.GetCancellationToken());
         });
 
@@ -130,10 +153,28 @@ class Program
         string? sort,
         bool noHeader,
         bool quiet,
+        string? timezone,
         CancellationToken ct)
     {
         try
         {
+            // Resolve timezone
+            TimeZoneInfo tz;
+            try
+            {
+                tz = ParseTimezone(timezone ?? "UTC");
+            }
+            catch (TimeZoneNotFoundException)
+            {
+                Console.Error.WriteLine($"Error: Unknown timezone '{timezone}'. Use a UTC offset (e.g. -4, +5:30) or --list-timezones to see named IDs.");
+                return 1;
+            }
+
+            if (!quiet && tz.Id != "UTC")
+            {
+                Console.Error.WriteLine($"Timezone: {tz.DisplayName}");
+            }
+
             // Expand wildcards in input paths
             var inputFiles = EventReader.ExpandInputPaths(input).ToList();
 
@@ -166,8 +207,10 @@ class Program
                 }
             }
 
+            var totalStopwatch = Stopwatch.StartNew();
+
             var reader = new EventReader(dbResolver, quiet);
-            var exporter = new EventExporter(noHeader);
+            var exporter = new EventExporter(noHeader, tz);
             var filter = new EventFilter
             {
                 Levels = levels,
@@ -184,7 +227,7 @@ class Program
                 
                 if (!quiet)
                 {
-                    Console.Error.WriteLine($"Total events read: {allEvents.Count:N0}");
+                    Console.Error.WriteLine($"Total events read: {allEvents.Count:N0} ({totalStopwatch.Elapsed.TotalSeconds:F1}s)");
                 }
 
                 if (filter.HasFilters)
@@ -205,7 +248,7 @@ class Program
                 
                 if (!quiet)
                 {
-                    Console.Error.WriteLine($"Exported to: {output.FullName}");
+                    Console.Error.WriteLine($"Exported to: {output.FullName} ({totalStopwatch.Elapsed.TotalSeconds:F1}s)");
                 }
             }
             else
@@ -214,6 +257,7 @@ class Program
                 foreach (var inputFile in inputFiles)
                 {
                     var outputPath = GenerateOutputFileNameForFile(inputFile, format);
+                    var fileStopwatch = Stopwatch.StartNew();
                     
                     if (!quiet)
                     {
@@ -224,7 +268,7 @@ class Program
                     
                     if (!quiet)
                     {
-                        Console.Error.WriteLine($"  Read {events.Count:N0} events");
+                        Console.Error.WriteLine($"  Read {events.Count:N0} events ({fileStopwatch.Elapsed.TotalSeconds:F1}s)");
                     }
 
                     if (filter.HasFilters)
@@ -245,13 +289,19 @@ class Program
                     
                     if (!quiet)
                     {
-                        Console.Error.WriteLine($"  Exported to: {outputPath}");
+                        Console.Error.WriteLine($"  Exported to: {outputPath} ({fileStopwatch.Elapsed.TotalSeconds:F1}s)");
                     }
                 }
             }
 
             // Cleanup
             dbResolver?.Dispose();
+
+            totalStopwatch.Stop();
+            if (!quiet)
+            {
+                Console.Error.WriteLine($"Completed in {totalStopwatch.Elapsed.TotalSeconds:F1}s");
+            }
 
             return 0;
         }
@@ -333,6 +383,50 @@ class Program
 
         var outputPath = Path.Combine(outputDir ?? ".", $"{baseName}_events{extension}");
         return new FileInfo(outputPath);
+    }
+
+    /// <summary>
+    /// Parse a timezone string: supports UTC offsets (e.g. -4, +5:30, -05:00) and named IDs
+    /// </summary>
+    static TimeZoneInfo ParseTimezone(string value)
+    {
+        var trimmed = value.Trim();
+
+        // Try parsing as a numeric UTC offset (e.g. -4, +5:30, -05:00, 0)
+        if (trimmed == "0" || trimmed == "+0" || trimmed == "-0")
+            return TimeZoneInfo.Utc;
+
+        if (trimmed.StartsWith('+') || trimmed.StartsWith('-'))
+        {
+            // Try as a number of hours first (e.g. -4, +5, -05)
+            if (double.TryParse(trimmed, System.Globalization.NumberStyles.AllowLeadingSign | System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out var hours)
+                && hours >= -14 && hours <= 14)
+            {
+                var ts = TimeSpan.FromHours(hours);
+                return TimeZoneInfo.CreateCustomTimeZone(
+                    $"UTC{(ts >= TimeSpan.Zero ? "+" : "")}{(int)ts.TotalHours}:{Math.Abs(ts.Minutes):D2}",
+                    ts,
+                    $"(UTC{(ts >= TimeSpan.Zero ? "+" : "")}{(int)ts.TotalHours}:{Math.Abs(ts.Minutes):D2})",
+                    $"UTC{(ts >= TimeSpan.Zero ? "+" : "")}{(int)ts.TotalHours}:{Math.Abs(ts.Minutes):D2}");
+            }
+
+            // Try as h:mm or hh:mm offset (e.g. +5:30, -05:00)
+            var colonPart = trimmed.StartsWith('+') ? trimmed.Substring(1) : trimmed;
+            if (colonPart.Contains(':') && TimeSpan.TryParse(colonPart, out var offset)
+                && offset.TotalHours >= -14 && offset.TotalHours <= 14)
+            {
+                if (trimmed.StartsWith('-') && offset > TimeSpan.Zero)
+                    offset = offset.Negate();
+                return TimeZoneInfo.CreateCustomTimeZone(
+                    $"UTC{(offset >= TimeSpan.Zero ? "+" : "")}{(int)offset.TotalHours}:{Math.Abs(offset.Minutes):D2}",
+                    offset,
+                    $"(UTC{(offset >= TimeSpan.Zero ? "+" : "")}{(int)offset.TotalHours}:{Math.Abs(offset.Minutes):D2})",
+                    $"UTC{(offset >= TimeSpan.Zero ? "+" : "")}{(int)offset.TotalHours}:{Math.Abs(offset.Minutes):D2}");
+            }
+        }
+
+        // Fall back to named timezone ID
+        return TimeZoneInfo.FindSystemTimeZoneById(trimmed);
     }
 
     /// <summary>

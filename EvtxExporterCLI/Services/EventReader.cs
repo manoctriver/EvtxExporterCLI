@@ -76,6 +76,10 @@ public partial class EventReader
                 if (!_quiet)
                     Console.Error.WriteLine($"  Found {events.Count:N0} events");
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"  Error: {ex.Message}");
@@ -95,26 +99,58 @@ public partial class EventReader
         // Include parent folder in source file name for better context
         var sourceFile = GetSourceFileLabel(filePath);
 
-        using var reader = new EventLogReader(filePath, PathType.FilePath);
+        // Warn if the EVTX file has the DIRTY flag (not cleanly closed)
+        if (!_quiet && HasDirtyFlag(filePath))
+        {
+            Console.Error.WriteLine($"  Warning: {Path.GetFileName(filePath)} has the DIRTY flag set (not cleanly closed). Some records may be unreadable.");
+        }
 
-        EventRecord? record;
-        while ((record = reader.ReadEvent()) != null)
+        using var reader = new EventLogReader(filePath, PathType.FilePath);
+        int skippedCount = 0;
+
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
 
+            EventRecord? record;
+            try
+            {
+                record = reader.ReadEvent();
+            }
+            catch (Exception)
+            {
+                skippedCount++;
+                continue;
+            }
+
+            if (record == null)
+                break;
+
             using (record)
             {
-                var item = new EventItem
+                try
                 {
-                    TimeCreated = record.TimeCreated,
-                    Level = GetLevelName(record.Level),
-                    Source = record.ProviderName ?? "",
-                    Id = record.Id,
-                    Description = TryGetMessage(record),
-                    SourceFile = sourceFile
-                };
-                events.Add(item);
+                    var item = new EventItem
+                    {
+                        TimeCreated = record.TimeCreated,
+                        Level = GetLevelName(record.Level),
+                        Source = record.ProviderName ?? "",
+                        Id = record.Id,
+                        Description = TryGetMessage(record),
+                        SourceFile = sourceFile
+                    };
+                    events.Add(item);
+                }
+                catch
+                {
+                    skippedCount++;
+                }
             }
+        }
+
+        if (skippedCount > 0 && !_quiet)
+        {
+            Console.Error.WriteLine($"  Warning: Skipped {skippedCount} corrupted record(s)");
         }
 
         return events;
@@ -165,9 +201,16 @@ public partial class EventReader
         }
 
         // Fall back to event data properties
-        if (record.Properties?.Count > 0)
+        try
         {
-            return string.Join(", ", record.Properties.Select(p => p.Value?.ToString() ?? ""));
+            if (record.Properties?.Count > 0)
+            {
+                return string.Join(", ", record.Properties.Select(p => p.Value?.ToString() ?? ""));
+            }
+        }
+        catch
+        {
+            // Properties access can fail on corrupted records
         }
 
         return "";
@@ -197,5 +240,30 @@ public partial class EventReader
         }
 
         return cleanFileName;
+    }
+
+    /// <summary>
+    /// Check if an EVTX file has the DIRTY flag set in its header
+    /// </summary>
+    private static bool HasDirtyFlag(string filePath)
+    {
+        try
+        {
+            using var stream = File.OpenRead(filePath);
+            if (stream.Length < 0x7C) return false;
+
+            var header = new byte[0x80];
+            stream.ReadExactly(header, 0, header.Length);
+
+            // Verify ElfFile magic
+            if (header[0] != 0x45 || header[1] != 0x6C || header[2] != 0x66) return false;
+
+            var flags = BitConverter.ToInt32(header, 0x78);
+            return (flags & 1) != 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }
