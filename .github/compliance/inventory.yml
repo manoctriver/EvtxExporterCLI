@@ -1,5 +1,0 @@
-inventory:
-- source: ServiceTree
-  items:
-  - id: 94e1e2bb-9322-4d96-99bb-15d9bb76b3d6
-  isProduction: true
